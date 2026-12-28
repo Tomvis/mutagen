@@ -169,6 +169,110 @@ class TMP4Info(TestCase):
             MP4Info(atoms, fileobj)
 
 
+class TMP4InfoFragmented(TestCase):
+    """In a fragmented file mdhd can be 0, as the samples are in the moofs"""
+
+    TRACK_ID = 7
+
+    def full_atom(self, name, data, flags=0, version=0):
+        return Atom.render(name, struct.pack(">I", version << 24 | flags) + data)
+
+    def moov(self, mvex=None, duration=0, tkhd_version=0):
+        # movie timescale: 1000, audio track timescale: 100
+        mvhd = self.full_atom(b"mvhd", struct.pack(">4I", 0, 0, 1000, 0))
+        times = b"\x00" * (16 if tkhd_version == 1 else 8)
+        tkhd = self.full_atom(
+            b"tkhd", times + struct.pack(">I", self.TRACK_ID),
+            version=tkhd_version)
+        mdhd = self.full_atom(b"mdhd", struct.pack(">4I", 0, 0, 100, duration))
+        hdlr = Atom.render(b"hdlr", b"\x00" * 8 + b"soun")
+        trak = Atom.render(b"trak", tkhd + Atom.render(b"mdia", mdhd + hdlr))
+        if mvex is not None:
+            trak += Atom.render(b"mvex", mvex)
+        return Atom.render(b"moov", mvhd + trak)
+
+    def trex(self, duration, track_id=TRACK_ID):
+        return self.full_atom(
+            b"trex", struct.pack(">5I", track_id, 1, duration, 0, 0))
+
+    def moof(self, *truns, **kwargs):
+        track_id = kwargs.get("track_id", self.TRACK_ID)
+        tfhd = kwargs.get("tfhd", b"")
+        flags = kwargs.get("tfhd_flags", 0)
+        tfhd = self.full_atom(
+            b"tfhd", struct.pack(">I", track_id) + tfhd, flags)
+        return Atom.render(
+            b"moof", Atom.render(b"traf", tfhd + b"".join(truns)))
+
+    def length(self, data):
+        fileobj = BytesIO(data)
+        return MP4Info(Atoms(fileobj), fileobj).length
+
+    def test_mehd(self):
+        mehd = self.full_atom(b"mehd", struct.pack(">I", 2500))
+        assert self.length(self.moov(mehd + self.trex(0))) == 2.5
+
+    def test_mehd_version_1(self):
+        mehd = self.full_atom(b"mehd", struct.pack(">Q", 2500), version=1)
+        assert self.length(self.moov(mehd)) == 2.5
+
+    def test_mdhd_wins(self):
+        mehd = self.full_atom(b"mehd", struct.pack(">I", 2500))
+        assert self.length(self.moov(mehd, duration=400)) == 4
+
+    def test_trun_sample_durations(self):
+        # with data offset, first sample flags; duration and size per sample
+        trun1 = self.full_atom(
+            b"trun", struct.pack(">3I4I", 2, 0, 0, 100, 9999, 50, 9999), 0x305)
+        # duration, size, flags and composition offset per sample
+        trun2 = self.full_atom(
+            b"trun", struct.pack(">I4I", 1, 25, 9999, 9999, 9999), 0xf00)
+        data = self.moov(self.trex(9999)) + \
+            self.moof(trun1, trun2) + self.moof(trun2)
+        assert self.length(data) == 2
+
+    def test_trun_default_durations(self):
+        trun = self.full_atom(b"trun", struct.pack(">3I", 2, 9999, 9999), 0x200)
+        # from trex, then overridden by tfhd, which has a base data offset
+        # and a sample description index in front of the duration
+        data = self.moov(self.trex(100) + self.trex(9999, track_id=8)) + \
+            self.moof(trun) + \
+            self.moof(trun, tfhd=struct.pack(">Q2I", 0, 1, 50), tfhd_flags=0xb)
+        assert self.length(data) == 3
+
+    def test_trun_ignores_other_tracks(self):
+        trun = self.full_atom(b"trun", struct.pack(">I", 3))
+        data = self.moov(self.trex(100) + self.trex(100, track_id=8)) + \
+            self.moof(trun) + self.moof(trun, track_id=8)
+        assert self.length(data) == 3
+
+    def test_tkhd_version_1(self):
+        trun = self.full_atom(b"trun", struct.pack(">I", 3))
+        data = self.moov(self.trex(100), tkhd_version=1) + self.moof(trun)
+        assert self.length(data) == 3
+
+    def test_mehd_zero(self):
+        mehd = self.full_atom(b"mehd", struct.pack(">I", 0))
+        trun = self.full_atom(b"trun", struct.pack(">I", 3))
+        assert self.length(
+            self.moov(mehd + self.trex(100)) + self.moof(trun)) == 3
+
+    def test_no_duration(self):
+        assert self.length(self.moov()) == 0
+        assert self.length(self.moov(self.trex(100))) == 0
+
+    def test_invalid(self):
+        # still readable, just without a length
+        trun = self.full_atom(b"trun", struct.pack(">I", 3))
+        assert self.length(self.moov(Atom.render(b"mehd", b""))) == 0
+        assert self.length(
+            self.moov(Atom.render(b"trex", b"")) + self.moof(trun)) == 0
+        for bad in [b"", b"\x00" * 4, b"\x00\x00\x01\x00\xff\xff\xff\xff"]:
+            data = self.moov(self.trex(100)) + \
+                self.moof(Atom.render(b"trun", bad))
+            assert self.length(data) == 0
+
+
 class TMP4Tags(TestCase):
 
     def wrap_ilst(self, data):

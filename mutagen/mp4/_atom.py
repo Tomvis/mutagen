@@ -12,7 +12,7 @@ from mutagen._util import convert_error
 # This is not an exhaustive list of container atoms, but just the
 # ones this module needs to peek inside.
 _CONTAINERS = [b"moov", b"udta", b"trak", b"mdia", b"meta", b"ilst",
-               b"stbl", b"minf", b"moof", b"traf"]
+               b"stbl", b"minf", b"moof", b"traf", b"mvex"]
 _SKIP_SIZE = {b"meta": 4}
 
 

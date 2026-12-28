@@ -1097,12 +1097,92 @@ class MP4Info(StreamInfo):
         except ZeroDivisionError:
             self.length = 0
 
+        if not length:
+            try:
+                self.length = self._get_fragmented_length(
+                    atoms, trak, unit, fileobj)
+            except (KeyError, ValueError, struct.error, ZeroDivisionError):
+                # not fragmented or invalid
+                pass
+
         try:
             atom = trak[b"mdia", b"minf", b"stbl", b"stsd"]
         except KeyError:
             pass
         else:
             self._parse_stsd(atom, fileobj)
+
+    def _get_fragmented_length(self, atoms, trak, unit, fileobj):
+        """Returns the length in seconds of a fragmented file, where the
+        duration in mdhd doesn't include the fragments and is usually 0.
+
+        Can raise KeyError, ValueError, struct.error or ZeroDivisionError.
+        """
+
+        def read(atom):
+            ok, data = atom.read(fileobj)
+            if not ok:
+                raise ValueError("not enough data")
+            return parse_full_atom(data)
+
+        moov = atoms[b"moov"]
+        mvex = moov[b"mvex",]
+
+        # The overall length, optional
+        for mehd in mvex.findall(b"mehd"):
+            version, _, data = read(mehd)
+            duration, = struct.unpack_from(">Q" if version == 1 else ">I", data)
+            if duration:
+                version, _, data = read(moov[b"mvhd",])
+                timescale, = struct.unpack_from(
+                    ">I", data, 16 if version == 1 else 8)
+                return duration / timescale
+
+        # Otherwise sum up the samples of all fragments of the track
+        version, _, data = read(trak[b"tkhd",])
+        track_id, = struct.unpack_from(">I", data, 16 if version == 1 else 8)
+
+        trex_duration = 0
+        for trex in mvex.findall(b"trex"):
+            _, _, data = read(trex)
+            trex_id, _, duration = struct.unpack_from(">3I", data)
+            if trex_id == track_id:
+                trex_duration = duration
+
+        total = 0
+        for moof in atoms.atoms:
+            if moof.name != b"moof":
+                continue
+            for traf in moof.findall(b"traf"):
+                _, flags, data = read(traf[b"tfhd",])
+                if struct.unpack_from(">I", data)[0] != track_id:
+                    continue
+                default_duration = trex_duration
+                if flags & 0x8:
+                    # skip base data offset and sample description index
+                    offset = 4 + (8 if flags & 0x1 else 0) + \
+                        (4 if flags & 0x2 else 0)
+                    default_duration, = struct.unpack_from(">I", data, offset)
+                for trun in traf.findall(b"trun"):
+                    total += self._get_trun_duration(
+                        *read(trun)[1:], default_duration)
+
+        return total / unit
+
+    @staticmethod
+    def _get_trun_duration(flags, data, default_duration):
+        """Can raise struct.error"""
+
+        count, = struct.unpack_from(">I", data)
+        if not flags & 0x100:
+            return count * default_duration
+
+        # skip data offset and first sample flags
+        offset = 4 + (4 if flags & 0x1 else 0) + (4 if flags & 0x4 else 0)
+        # duration, followed by size, flags and composition time offset
+        fields = 1 + sum(1 for f in (0x200, 0x400, 0x800) if flags & f)
+        values = struct.unpack_from(">%dI" % (count * fields), data, offset)
+        return sum(values[::fields])
 
     def _parse_stsd(self, atom, fileobj):
         """Sets channels, bits_per_sample, sample_rate and optionally bitrate.
